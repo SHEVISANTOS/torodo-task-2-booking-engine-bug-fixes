@@ -1,30 +1,29 @@
 // Slot prices in paise. booking-rules.md section 2.
-import { readFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { weekdayOf } from './ist.js';
 
 const BASE_PAISE = {
   box_cricket: { offPeak: 80000, peak: 140000, late: 100000 },
   football_5: { offPeak: 100000, peak: 160000, late: 100000 },
 };
 
-const SPECIAL_DATES_FILE = new URL('../data/special-dates.json', import.meta.url);
-
-// Read the file on every call, so that the office can add a special date
-// without restarting the server.
-async function loadSpecialDates() {
-  return JSON.parse(await readFile(SPECIAL_DATES_FILE, 'utf8'));
-}
+// Read once when the server starts (rules section 2: the office restarts the server
+// after editing the file). Each entry is { date, label }, so keep just the dates.
+const special = JSON.parse(readFileSync(new URL('../data/special-dates.json', import.meta.url), 'utf8'));
+const SURCHARGE_PAISE = special.surchargePaise;
+const SPECIAL_DATES = new Set(special.dates.map((d) => d.date));
 
 /** Price in paise of the one-hour slot starting at `hour` (IST) on `date` (YYYY-MM-DD). */
-export async function priceFor(pitch, date, hour) {
+export function priceFor(pitch, date, hour) {
   const table = BASE_PAISE[pitch.sport];
   let price = table.offPeak;
   if (hour >= 17) price = table.peak;
   if (hour >= 23) price = table.late;
 
-  const special = await loadSpecialDates();
-  const day = new Date(date).getDay(); // 0 = Sunday ... 6 = Saturday
-  if (day === 0 || day === 6 || special.dates.includes(date)) {
-    price += special.surchargePaise;
+  // Weekday of the date itself (India), never the computer's time zone.
+  const day = weekdayOf(date);
+  if (day === 'Sat' || day === 'Sun' || SPECIAL_DATES.has(date)) {
+    price += SURCHARGE_PAISE;
   }
   return price;
 }
