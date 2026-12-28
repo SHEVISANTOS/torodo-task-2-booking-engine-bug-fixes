@@ -39,46 +39,87 @@ export async function createHold(db, body, now) {
     throw new ApiError(422, 'TOO_FAR', 'Slots can be booked up to 14 days ahead.');
   }
 
-  // An expired hold (now >= expires_at) is no longer active: it blocks nothing (rules section 3).
-  const active = db.prepare(
-    `SELECT COUNT(*) AS n FROM holds WHERE phone = ? AND status = 'active' AND expires_at > ?`,
-  ).get(phone, now).n;
-  if (active >= MAX_ACTIVE_HOLDS) {
-    throw new ApiError(409, 'HOLD_LIMIT', 'You already hold 2 slots. Confirm or release one first.');
-  }
-  const taken = db.prepare(
-    `SELECT id FROM holds WHERE slot_id = ? AND (status = 'confirmed' OR (status = 'active' AND expires_at > ?))`,
-  ).get(slot.slotId, now);
-  if (taken) throw new ApiError(409, 'SLOT_TAKEN', 'Someone else is holding or has booked this slot.');
-
-  const amountPaise = await priceFor(slot.pitch, slot.date, slot.hour);
+  const amountPaise = priceFor(slot.pitch, slot.date, slot.hour);
   const id = randomUUID();
   const expiresAt = now + HOLD_MS;
-  db.prepare(
-    `INSERT INTO holds (id, slot_id, pitch_id, phone, name, amount_paise, status, created_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
-  ).run(id, slot.slotId, slot.pitch.id, phone, name, amountPaise, now, expiresAt);
-  return { holdId: id, slotId: slot.slotId, amountPaise, expiresAt: toIstIso(expiresAt) };
+
+  // Check and insert in one write transaction. BEGIN IMMEDIATE takes SQLite's write lock,
+  // so no other request (or other server on the same file) can slip in between.
+  return inTransaction(db, () => {
+    // An expired hold (now >= expires_at) is no longer active: it blocks nothing (rules section 3).
+    const active = db.prepare(
+      `SELECT COUNT(*) AS n FROM holds WHERE phone = ? AND status = 'active' AND expires_at > ?`,
+    ).get(phone, now).n;
+    if (active >= MAX_ACTIVE_HOLDS) {
+      throw new ApiError(409, 'HOLD_LIMIT', 'You already hold 2 slots. Confirm or release one first.');
+    }
+    db.prepare(
+      `INSERT INTO holds (id, slot_id, pitch_id, phone, name, amount_paise, status, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)`,
+    ).run(id, slot.slotId, slot.pitch.id, phone, name, amountPaise, now, expiresAt);
+
+    // Claim the slot (migration 002). slot_id is the primary key of slot_claims, so the database
+    // allows one claim per slot. An existing claim is taken over only if it is unconfirmed and
+    // expired. If nothing changed, someone else holds or has booked the slot; the hold row
+    // inserted above is rolled back with the transaction.
+    const claimed = db.prepare(
+      `INSERT INTO slot_claims (slot_id, hold_id, expires_at, confirmed) VALUES (?, ?, ?, 0)
+       ON CONFLICT (slot_id) DO UPDATE
+         SET hold_id = excluded.hold_id, expires_at = excluded.expires_at, confirmed = 0
+         WHERE slot_claims.confirmed = 0 AND slot_claims.expires_at <= ?`,
+    ).run(slot.slotId, id, expiresAt, now);
+    if (claimed.changes !== 1) throw new ApiError(409, 'SLOT_TAKEN', 'Someone else is holding or has booked this slot.');
+    return { holdId: id, slotId: slot.slotId, amountPaise, expiresAt: toIstIso(expiresAt) };
+  });
 }
 
 export function confirmHold(db, holdId, now) {
-  const hold = db.prepare('SELECT * FROM holds WHERE id = ?').get(holdId);
-  if (!hold) throw new ApiError(404, 'NO_SUCH_HOLD', 'There is no such hold.');
-  if (hold.status === 'released') throw new ApiError(409, 'HOLD_RELEASED', 'This hold was released.');
-  if (hold.status === 'active' && now >= hold.expires_at) {
-    throw new ApiError(410, 'HOLD_EXPIRED', 'This hold has expired. Please hold the slot again.');
-  }
+  return inTransaction(db, () => {
+    const hold = db.prepare('SELECT * FROM holds WHERE id = ?').get(holdId);
+    if (!hold) throw new ApiError(404, 'NO_SUCH_HOLD', 'There is no such hold.');
 
-  const ref = newBookingRef();
-  db.prepare(`UPDATE holds SET status = 'confirmed' WHERE id = ?`).run(holdId);
-  db.prepare('INSERT INTO bookings (ref, hold_id, slot_id, phone, amount_paise, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(ref, hold.id, hold.slot_id, hold.phone, hold.amount_paise, now);
-  return { bookingRef: ref, slotId: hold.slot_id, amountPaise: hold.amount_paise };
+    // Already confirmed (a double tap): give back the same booking, never a second one.
+    if (hold.status === 'confirmed') {
+      const booking = db.prepare('SELECT ref FROM bookings WHERE hold_id = ?').get(hold.id);
+      return { bookingRef: booking.ref, slotId: hold.slot_id, amountPaise: hold.amount_paise };
+    }
+    if (hold.status === 'released') throw new ApiError(409, 'HOLD_RELEASED', 'This hold was released.');
+    if (now >= hold.expires_at) {
+      throw new ApiError(410, 'HOLD_EXPIRED', 'This hold has expired. Please hold the slot again.');
+    }
+
+    // Only the hold that owns the slot's claim may confirm it.
+    const own = db.prepare(`UPDATE slot_claims SET confirmed = 1 WHERE slot_id = ? AND hold_id = ?`)
+      .run(hold.slot_id, hold.id);
+    if (own.changes !== 1) throw new ApiError(410, 'HOLD_EXPIRED', 'This hold has expired. Please hold the slot again.');
+
+    const ref = newBookingRef();
+    db.prepare('INSERT INTO bookings (ref, hold_id, slot_id, phone, amount_paise, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(ref, hold.id, hold.slot_id, hold.phone, hold.amount_paise, now);
+    db.prepare(`UPDATE holds SET status = 'confirmed' WHERE id = ?`).run(holdId);
+    return { bookingRef: ref, slotId: hold.slot_id, amountPaise: hold.amount_paise };
+  });
+}
+
+/** Runs fn inside BEGIN IMMEDIATE ... COMMIT, rolling back if it throws. fn must not await. */
+function inTransaction(db, fn) {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const result = fn();
+    db.exec('COMMIT');
+    return result;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }
 
 export function releaseHold(db, holdId) {
   const hold = db.prepare('SELECT * FROM holds WHERE id = ?').get(holdId);
   if (!hold) throw new ApiError(404, 'NO_SUCH_HOLD', 'There is no such hold.');
   if (hold.status === 'confirmed') throw new ApiError(409, 'ALREADY_CONFIRMED', 'A confirmed booking cannot be released here.');
-  db.prepare(`UPDATE holds SET status = 'released' WHERE id = ?`).run(holdId);
+  inTransaction(db, () => {
+    db.prepare(`UPDATE holds SET status = 'released' WHERE id = ?`).run(holdId);
+    db.prepare('DELETE FROM slot_claims WHERE hold_id = ?').run(holdId); // the slot is free again
+  });
 }

@@ -68,7 +68,7 @@ export async function gridFor(db, pitch, date, now) {
   for (const hour of openHours(pitch, date)) {
     const slotId = makeSlotId(pitch.id, date, hour);
     const status = state.get(slotId) ?? (isBookable(date, hour, now) ? 'free' : 'closed');
-    slots.push({ slotId, start: hh(hour), end: hh(hour + 1), pricePaise: await priceFor(pitch, date, hour), status });
+    slots.push({ slotId, start: hh(hour), end: hh(hour + 1), pricePaise: priceFor(pitch, date, hour), status });
   }
   return slots;
 }
