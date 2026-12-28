@@ -8,7 +8,14 @@
  *   80050      -> '₹800.50'     (paise shown only when they are not zero)
  */
 export function formatRupees(paise) {
-  return `₹${paise.toLocaleString('en-US')}`;
+  const rupees = Math.floor(paise / 100);
+  const rest = paise % 100;
+  // Indian grouping: the last 3 digits, then groups of 2 (1,23,45,678).
+  const digits = String(rupees);
+  const last3 = digits.slice(-3);
+  const front = digits.slice(0, -3).replace(/\B(?=(\d{2})+$)/g, ',');
+  const grouped = front ? `${front},${last3}` : last3;
+  return rest === 0 ? `₹${grouped}` : `₹${grouped}.${String(rest).padStart(2, '0')}`;
 }
 
 /** '18:00' -> '6 pm', '06:00' -> '6 am', '12:00' -> '12 noon', '24:00' -> 'midnight' */
